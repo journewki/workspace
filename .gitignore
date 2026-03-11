@@ -1,0 +1,10 @@
+# RISC-V compiled toolchain (large binaries, not source)
+riscv/
+
+# Common build artifacts
+*.o
+*.a
+*.so
+build/
+__pycache__/
+*.pyc

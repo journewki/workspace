@@ -1,0 +1,19 @@
+[submodule "gem5"]
+	path = gem5
+	url = https://github.com/PSAL-POSTECH/gem5.git
+
+[submodule "llvm-project"]
+	path = llvm-project
+	url = https://github.com/PSAL-POSTECH/llvm-project.git
+
+[submodule "PyTorchSim"]
+	path = PyTorchSim
+	url = git@github.com:journewki/PyTorchSim.git
+
+[submodule "riscv-isa-sim"]
+	path = riscv-isa-sim
+	url = https://github.com/PSAL-POSTECH/riscv-isa-sim.git
+
+[submodule "riscv-pk"]
+	path = riscv-pk
+	url = https://github.com/riscv-software-src/riscv-pk.git
