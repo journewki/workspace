@@ -12,7 +12,7 @@
 
 [submodule "riscv-isa-sim"]
 	path = riscv-isa-sim
-	url = https://github.com/PSAL-POSTECH/riscv-isa-sim.git
+	url = git@github.com:journewki/riscv-isa-sim.git
 
 [submodule "riscv-pk"]
 	path = riscv-pk
