@@ -206,6 +206,8 @@ class ExtensionWrapperCodegen(wrapper.PythonWrapperCodegen):
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(self.wrapper_call.indent())
+            from torch._inductor.codegen.wrapper import EfficientPeakEstimate
+            self.estimate_peak = EfficientPeakEstimate()
             self.memory_plan_reuse()
             with self.set_writeline(self.wrapper_call.writeline):
                 for line in self.lines:
@@ -827,10 +829,16 @@ class MLIRKernel(mlir_common.BaseMLIRKernel):
                     result = ops.mul(dim_list[int(str(arg.args[0])[1:])], coeff_vec)
                     arg_lists.append(result)
                 else:
+                    import logging as _logging
+                    _logging.getLogger(__name__).warning(
+                        "_index_expr Mul unsupported: arg=%r args=%r renamed=%r", arg, arg.args, renamed_expression)
                     raise NotImplementedError("Not supporting format")
             elif isinstance(arg, sympy.Symbol):
                 arg_lists.append(dim_list[int(str(arg)[1:])])
             else:
+                import logging as _logging
+                _logging.getLogger(__name__).warning(
+                    "_index_expr else unsupported: arg=%r type=%s renamed=%r", arg, type(arg).__name__, renamed_expression)
                 raise NotImplementedError("Not supporting format")
         if isinstance(renamed_expression, sympy.Symbol):
             arg_lists.append(dim_list[int(str(renamed_expression)[1:])])

@@ -4,7 +4,7 @@ from typing import Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
-from torch._inductor.decomposition import register_decomposition
+from torch._inductor.decomposition import register_decomposition, decompositions as _inductor_decompositions
 
 aten = torch.ops.aten  # only for @register_decomposition target
 
@@ -209,6 +209,197 @@ def decompose_convolution(
         tuple(dilation),
         gcount,
     )
+
+def _conv_grad_input(
+    grad_output: torch.Tensor,
+    weight: torch.Tensor,
+    input_shape: Tuple[int, ...],
+    padding: Tuple[int, int],
+    dilation: Tuple[int, int],
+    groups: int,
+) -> torch.Tensor:
+    """
+    Compute grad_input for a stride=1 convolution without any tensor flip.
+
+    Equivalent to conv_transpose2d(grad_output, weight, stride=1, padding=p).
+
+    Key insight: conv_transpose = conv(pad(go, K-1-p), flip(w)).
+    Instead of flipping w (which generates negative DMA strides in MLIR), we pad
+    grad_output with full_p = K-1-p and access weight at the reversed kernel index
+    (Kh-1-ki, Kw-1-kj), which is a plain scalar index — no negative stride.
+
+    For each kernel position (ki, kj):
+        patch  = go_padded[:, :, ki:ki+H, kj:kj+W]          # simple slice
+        wg_kij = weight[g_slice, :, Kh-1-ki, Kw-1-kj]       # reversed index, no flip
+        contrib[n, cin, h, w] = sum_cout(patch[n, cout, h, w] * wg_kij[cout, cin])
+    """
+    N, C_in, H_in, W_in = input_shape
+    C_out = weight.shape[0]
+    cin_per_g = weight.shape[1]
+    Kh, Kw = weight.shape[2], weight.shape[3]
+    cout_per_g = C_out // groups
+    full_ph = dilation[0] * (Kh - 1) - padding[0]
+    full_pw = dilation[1] * (Kw - 1) - padding[1]
+
+    go_pad = F.pad(grad_output, (full_pw, full_pw, full_ph, full_ph))
+
+    kij_results = []
+    for ki in range(Kh):
+        for kj in range(Kw):
+            # Plain slice into padded grad_output — no flip, no negative stride
+            patch = go_pad[:, :, ki:ki + H_in, kj:kj + W_in]   # [N, C_out, H_in, W_in]
+            # Use REVERSED kernel indices to avoid weight.flip()
+            ri, rj = Kh - 1 - ki, Kw - 1 - kj
+
+            group_results = []
+            for g in range(groups):
+                ds, de = g * cout_per_g, (g + 1) * cout_per_g
+                pg = patch[:, ds:de]                    # [N, cout_per_g, H_in, W_in]
+                # weight may be channels_last with strides like (576,1,192,64);
+                # scalar-indexing dims 2,3 yields [cout_per_g, cin_per_g] with stride (576,1).
+                # .contiguous() forces a copy so MLIR codegen sees stride (cin_per_g, 1).
+                wg = weight[ds:de, :, ri, rj].contiguous()  # [cout_per_g, cin_per_g]
+                # [N*H*W, cout_per_g] @ [cout_per_g, cin_per_g] → [N*H*W, cin_per_g]
+                contrib = torch.mm(
+                    pg.permute(0, 2, 3, 1).reshape(-1, cout_per_g),
+                    wg,
+                ).reshape(N, H_in, W_in, cin_per_g).permute(0, 3, 1, 2)  # [N, cin_per_g, H, W]
+                group_results.append(contrib)
+
+            kij_results.append(torch.cat(group_results, dim=1))  # [N, C_in, H, W]
+
+    # Sum over all Kh*Kw positions (no in-place ops, no flip)
+    result = kij_results[0]
+    for t in kij_results[1:]:
+        result = result + t
+    return result
+
+
+def _conv_backward_weight(
+    input: torch.Tensor,
+    grad_output: torch.Tensor,
+    weight_shape: Tuple[int, ...],
+    stride: Tuple[int, int],
+    padding: Tuple[int, int],
+    dilation: Tuple[int, int],
+    groups: int,
+) -> torch.Tensor:
+    """
+    Compute grad_weight via gather + matmul (no in-place ops).
+
+    For each kernel position (ki, kj):
+      1. Gather the input patch using arange + _unsafe_index (same as forward).
+      2. For each group: mm(grad_flat, patch_flat^T) → [cout_pg, cin_pg].
+      3. Collect all results into a list, stack and reshape to weight_shape.
+    """
+    N = input.shape[0]
+    C_out, cin_per_g, Kh, Kw = weight_shape
+    cout_per_g = C_out // groups
+    H_out = grad_output.shape[2]
+    W_out = grad_output.shape[3]
+
+    x_pad = F.pad(input, (padding[1], padding[1], padding[0], padding[0]))
+
+    # Build results per (ki, kj) position — no in-place writes
+    kij_results = []  # each entry: [C_out, cin_per_g]
+    for ki in range(Kh):
+        rows = torch.arange(H_out, device=input.device, dtype=torch.long) * stride[0] + ki * dilation[0]
+        for kj in range(Kw):
+            cols = torch.arange(W_out, device=input.device, dtype=torch.long) * stride[1] + kj * dilation[1]
+            patch = x_pad[:, :, rows[:, None], cols[None, :]]  # [N, C_in, H_out, W_out]
+
+            group_results = []  # each: [cout_per_g, cin_per_g]
+            for g in range(groups):
+                cs, ce = g * cin_per_g, (g + 1) * cin_per_g
+                ds, de = g * cout_per_g, (g + 1) * cout_per_g
+                # Permute then reshape may leave non-contiguous strides; force contiguous
+                # so the MLIR codegen sees simple (row, 1) strides for DMA.
+                pg = patch[:, cs:ce].permute(1, 0, 2, 3).reshape(cin_per_g, -1).contiguous()   # [cin_pg, N*H*W]
+                dg = grad_output[:, ds:de].permute(1, 0, 2, 3).reshape(cout_per_g, -1).contiguous()  # [cout_pg, N*H*W]
+                # pg.t() is [N*H*W, cin_pg] non-contiguous; force contiguous to keep DMA strides clean.
+                group_results.append(torch.mm(dg, pg.t().contiguous()))  # [cout_pg, cin_pg]
+
+            # Cat groups along output-channel dim: [C_out, cin_per_g]
+            kij_results.append(torch.cat(group_results, dim=0))
+
+    # Stack over kernel positions: [Kh*Kw, C_out, cin_per_g]
+    # Then reshape + permute to [C_out, cin_per_g, Kh, Kw]
+    return torch.stack(kij_results, dim=0).reshape(Kh, Kw, C_out, cin_per_g).permute(2, 3, 0, 1)
+
+
+# PyTorch 2.11 registers a GPU-only decomposition for convolution_backward that returns
+# NotImplemented for non-GPU devices (like NPU).  Remove it so our full decomposition takes over.
+_inductor_decompositions.pop(aten.convolution_backward.default, None)
+
+
+@register_decomposition(aten.convolution_backward.default)
+def decompose_convolution_backward(
+    grad_output: torch.Tensor,
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias_sizes: Optional[Sequence[int]],
+    stride: Sequence[int],
+    padding: Sequence[int],
+    dilation: Sequence[int],
+    transposed: bool,
+    output_padding: Sequence[int],
+    groups: Union[int, torch.SymInt],
+    output_mask: Sequence[bool],
+):
+    """
+    Decompose aten.convolution_backward into supported primitives.
+
+    grad_input:  conv_transpose expressed as regular conv2d with flipped weight (stride=1 only;
+                 stride>1 not yet supported).
+    grad_weight: gather (arange + _unsafe_index) per kernel position + mm per group.
+    grad_bias:   sum over N, H, W (dims 0, 2, 3).
+    """
+    if transposed:
+        raise NotImplementedError(
+            "PyTorchSim decompose_convolution_backward: transposed=True (i.e. backward through "
+            "ConvTranspose2d) is not yet supported."
+        )
+
+    try:
+        gcount = operator.index(groups)
+    except (TypeError, ValueError):
+        return NotImplemented
+
+    stride = tuple(stride)
+    padding = tuple(padding)
+    dilation = tuple(dilation)
+    output_padding = tuple(output_padding)
+
+    need_gi, need_gw, need_gb = output_mask
+    grad_input = grad_weight = grad_bias = None
+
+    # --- grad_bias ---
+    if need_gb and bias_sizes:
+        grad_bias = grad_output.sum([0, 2, 3])
+
+    # --- grad_input ---
+    if need_gi:
+        if stride != (1, 1):
+            raise NotImplementedError(
+                f"PyTorchSim decompose_convolution_backward: grad_input with stride={stride} "
+                "is not yet supported (only stride=(1,1) is implemented)."
+            )
+        grad_input = _conv_grad_input(
+            grad_output, weight,
+            (input.shape[0], input.shape[1], input.shape[2], input.shape[3]),
+            padding, dilation, gcount,
+        )
+
+    # --- grad_weight ---
+    if need_gw:
+        grad_weight = _conv_backward_weight(
+            input, grad_output,
+            (weight.shape[0], weight.shape[1], weight.shape[2], weight.shape[3]),
+            stride, padding, dilation, gcount,
+        )
+
+    return grad_input, grad_weight, grad_bias
+
 
 @register_decomposition(aten._native_multi_head_attention.default)
 def decompose_native_multi_head_attention(

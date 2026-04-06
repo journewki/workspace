@@ -34,9 +34,9 @@ class MLIRScheduling(BaseScheduling):
         config.inplace_buffers = False # FIXME. inout kernel makes trouble.. So disabled it!
         self.max_fusion_size = 5
 
-    def can_fuse_with_exceptions(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+    def can_fuse_with_exceptions(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode, is_reorder_round: bool = False) -> bool:
         if not extension_config.CONFIG_FUSION_PROLOGUE:
-            return self.scheduler.can_fuse_origin(node1, node2)
+            return self.scheduler.can_fuse_origin(node1, node2, is_reorder_round)
 
         # Extract base template node
         base_template_node1 = [node for node in node1.get_nodes() if node.is_template()]
@@ -62,7 +62,7 @@ class MLIRScheduling(BaseScheduling):
             if list(node1.read_writes.writes)[0].name in [dep.name for dep in node2.read_writes.reads]:
                 node1 = self.revert_group(node1)
                 return True
-        return self.scheduler.can_fuse_origin(node1, node2)
+        return self.scheduler.can_fuse_origin(node1, node2, is_reorder_round)
 
 
     def _set_flush_status(self, status: bool):

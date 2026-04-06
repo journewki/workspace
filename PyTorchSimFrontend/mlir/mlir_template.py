@@ -16,7 +16,6 @@ from unittest.mock import patch
 from torch._inductor.codegen.common import KernelTemplate, CSE, DeferredLine
 from torch._inductor.ir import Buffer, IRNode, TemplateBuffer, ChoiceCaller, ir_node_to_tensor
 from torch._inductor.select_algorithm import PartialRender
-from torch._inductor.codegen.cuda.cuda_kernel import CUDATemplateCaller
 from torch._inductor.autotune_process import TensorMeta
 from torch._inductor.virtualized import V, NullHandler, _ops as ops
 from torch._inductor.utils import IndentedBuffer
@@ -1280,21 +1279,52 @@ class MLIRTemplateKernel(MLIRKernel, BaseMLIRHardwareInfo):
                 self.compute_body_loop.step = tile_desc.get_compute_vec_size()
         return tile_desc
 
-class MLIRTemplateCaller(CUDATemplateCaller):
+class MLIRTemplateBuffer(TemplateBuffer):
+    """TemplateBuffer subclass that carries MLIR-specific metadata used by MLIRScheduling."""
+    def __init__(self, layout, inputs, make_kernel_render, template, supports_epilogue_fusion):
+        super().__init__(layout=layout, inputs=inputs, make_kernel_render=make_kernel_render)
+        self.template = template
+        self.supports_epilogue_fusion = supports_epilogue_fusion
+
+
+class MLIRTemplateCaller(ChoiceCaller):
     def __init__(self, name, category, input_nodes, layout, make_kernel_render, supports_epilogue_fusion, template, info_kwargs, description):
-        bmreq = MLIRBenchmarkRequest(
+        super().__init__(name, input_nodes, layout, description)
+        self.category = category
+        self.make_kernel_render = make_kernel_render
+        self.bmreq = MLIRBenchmarkRequest(
             kernel_name=name,
             input_tensor_meta=list(),
             output_tensor_meta=list(),
             extra_args=[],
             source_code="",
         )
-        super().__init__(name, category, input_nodes, layout, make_kernel_render, bmreq, supports_epilogue_fusion, template, info_kwargs, description)
+        self.supports_epilogue_fusion = supports_epilogue_fusion
+        self.template = template
+        self.info_kwargs = info_kwargs
+
     def __str__(self):
         return f"MLIRTemplateCaller(source_file={self.bmreq.source_file})"
 
     def call_name(self) -> str:
         return f"mlir_template_kernels.{self.name}"
+
+    def output_node(self):
+        from torch._inductor.ir import TensorBox
+        buffer = MLIRTemplateBuffer(
+            layout=self.layout,
+            inputs=self.input_nodes,
+            make_kernel_render=self.make_kernel_render,
+            template=self.template,
+            supports_epilogue_fusion=self.supports_epilogue_fusion,
+        )
+        return TensorBox.create(buffer)
+
+    def hash_key(self) -> str:
+        return self.name
+
+    def to_callable(self):
+        raise NotImplementedError("MLIRTemplateCaller.to_callable() not supported")
 
 class MLIRTemplate(KernelTemplate):
     index_counter = itertools.count()
