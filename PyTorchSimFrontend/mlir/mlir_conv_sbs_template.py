@@ -101,6 +101,10 @@ func.func @{{ KERNEL_NAME }}{{kernel.def_conv_kernel(inputs=[X, W, BIAS], output
 class MLIRConvSingleBatchStridedTemplate(MLIRConvCommonTemplate):
     WRAPPER_TEMPLATE = r"""
 def {{ FUNC_NAME }}{{kernel.def_wrapper()}}:
+    # Ensure X is a contiguous 4-D [BATCH, I_C, I_H, I_W] tensor.
+    # .reshape handles a 3-D reinterpret_tensor from Inductor buffer reuse.
+    # .contiguous handles channels_last (permuted) input from transformer unflatten+permute.
+    X = X.reshape({{ BATCH }}, {{ I_C }}, {{ I_H }}, {{ I_W }}).contiguous()
     # Padding input
     padded_shape = list(X.shape)
     padded_shape[2] += 2 * {{ PADDING_H }}

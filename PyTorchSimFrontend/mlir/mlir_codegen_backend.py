@@ -745,6 +745,49 @@ class MLIRKernel(mlir_common.BaseMLIRKernel):
     def indirect_indexing(self, index_var, size, check=True, wrap_neg=True):
         return str(index_var)
 
+    def _expr_atom_to_vec(self, expr, dim_list, compute_vec_size):
+        """Convert a sympy sub-expression (possibly non-linear) to a vectorized MLIR value."""
+        try:
+            from torch._inductor.utils import FloorDiv, ModularIndexing
+            _NL_TYPES = (FloorDiv, ModularIndexing)
+        except ImportError:
+            FloorDiv = None
+            ModularIndexing = None
+            _NL_TYPES = ()
+
+        if isinstance(expr, sympy.Integer):
+            with self.override_buffer_cse(buffer=self.const_buffer, cse=self.const_cse):
+                c_val = self.get_const_cse(int(expr), "index")
+                return ops.broadcast(c_val, compute_vec_size)
+
+        if isinstance(expr, sympy.Symbol):
+            return dim_list[int(str(expr)[1:])]
+
+        if FloorDiv is not None and isinstance(expr, FloorDiv):
+            inner_vec = self._expr_atom_to_vec(expr.args[0], dim_list, compute_vec_size)
+            with self.override_buffer_cse(buffer=self.const_buffer, cse=self.const_cse):
+                divisor_val = self.get_const_cse(int(expr.args[1]), "index")
+                divisor_vec = ops.broadcast(divisor_val, compute_vec_size)
+            return ops.truncdiv(inner_vec, divisor_vec)
+
+        if ModularIndexing is not None and isinstance(expr, ModularIndexing):
+            x_expr = expr.args[0]
+            div_int = int(expr.args[1])
+            mod_int = int(expr.args[2])
+            x_vec = self._expr_atom_to_vec(x_expr, dim_list, compute_vec_size)
+            with self.override_buffer_cse(buffer=self.const_buffer, cse=self.const_cse):
+                mod_val = self.get_const_cse(mod_int, "index")
+                mod_vec = ops.broadcast(mod_val, compute_vec_size)
+            if div_int == 1:
+                return ops.remainder(x_vec, mod_vec)
+            else:
+                with self.override_buffer_cse(buffer=self.const_buffer, cse=self.const_cse):
+                    div_val = self.get_const_cse(div_int, "index")
+                    div_vec = ops.broadcast(div_val, compute_vec_size)
+                return ops.remainder(ops.truncdiv(x_vec, div_vec), mod_vec)
+
+        raise NotImplementedError(f"_expr_atom_to_vec: unsupported expression type {type(expr)}")
+
     def _index_expr(self, tile_desc, renamed_expression, index, base_vector_index):
         # In case of index expr, dimension size should be divisible by tile size
         if not self.kernel_group.tile_desc.is_dim_dividable(self.ranges):
@@ -828,20 +871,49 @@ class MLIRKernel(mlir_common.BaseMLIRKernel):
                         coeff_vec = ops.broadcast(coeff, compute_vec_size)
                     result = ops.mul(dim_list[int(str(arg.args[0])[1:])], coeff_vec)
                     arg_lists.append(result)
+                elif isinstance(arg.args[0], sympy.Integer):
+                    coeff = int(arg.args[0])
+                    with self.override_buffer_cse(buffer=self.const_buffer, cse=self.const_cse):
+                        coeff_val = self.get_const_cse(coeff, "index")
+                        coeff_vec = ops.broadcast(coeff_val, compute_vec_size)
+                    inner_vec = self._expr_atom_to_vec(arg.args[1], dim_list, compute_vec_size)
+                    arg_lists.append(ops.mul(coeff_vec, inner_vec))
+                elif isinstance(arg.args[1], sympy.Integer):
+                    coeff = int(arg.args[1])
+                    with self.override_buffer_cse(buffer=self.const_buffer, cse=self.const_cse):
+                        coeff_val = self.get_const_cse(coeff, "index")
+                        coeff_vec = ops.broadcast(coeff_val, compute_vec_size)
+                    inner_vec = self._expr_atom_to_vec(arg.args[0], dim_list, compute_vec_size)
+                    arg_lists.append(ops.mul(inner_vec, coeff_vec))
                 else:
-                    import logging as _logging
-                    _logging.getLogger(__name__).warning(
-                        "_index_expr Mul unsupported: arg=%r args=%r renamed=%r", arg, arg.args, renamed_expression)
                     raise NotImplementedError("Not supporting format")
             elif isinstance(arg, sympy.Symbol):
                 arg_lists.append(dim_list[int(str(arg)[1:])])
             else:
-                import logging as _logging
-                _logging.getLogger(__name__).warning(
-                    "_index_expr else unsupported: arg=%r type=%s renamed=%r", arg, type(arg).__name__, renamed_expression)
-                raise NotImplementedError("Not supporting format")
+                # Handle standalone FloorDiv/ModularIndexing as direct args in Add
+                try:
+                    from torch._inductor.utils import FloorDiv as _FD, ModularIndexing as _MI
+                    _NL_TYPES = (_FD, _MI)
+                except ImportError:
+                    _NL_TYPES = ()
+                if _NL_TYPES and isinstance(arg, _NL_TYPES):
+                    arg_lists.append(self._expr_atom_to_vec(arg, dim_list, compute_vec_size))
+                else:
+                    raise NotImplementedError("Not supporting format")
+        # Handle top-level non-Add: Symbol, FloorDiv, or ModularIndexing.
+        # These must be checked AFTER the args loop because sympy.Symbol.args == ()
+        # and FloorDiv/ModularIndexing args would be mis-processed as a linear sum.
+        # For the top-level non-Add cases, arg_lists was populated by iterating
+        # over sub-expressions which is wrong; detect and override here.
+        try:
+            from torch._inductor.utils import FloorDiv as _FD, ModularIndexing as _MI
+            _NL_TOP = (_FD, _MI)
+        except ImportError:
+            _NL_TOP = ()
         if isinstance(renamed_expression, sympy.Symbol):
-            arg_lists.append(dim_list[int(str(renamed_expression)[1:])])
+            arg_lists = [dim_list[int(str(renamed_expression)[1:])]]
+        elif _NL_TOP and isinstance(renamed_expression, _NL_TOP):
+            arg_lists = [self._expr_atom_to_vec(renamed_expression, dim_list, compute_vec_size)]
         accum = arg_lists[0]
         for arg in arg_lists[1:]:
             accum = ops.add(accum, arg)

@@ -20,6 +20,14 @@ from . import mlir_common
 from . import mlir_lowering # DO NOT REMOVE THIS LINE, it is used for lowering
 from . import mlir_decomposition # DO NOT REMOVE THIS LINE, it is used for decomposition
 
+# Sympy node types produced by permute+reshape that require non-linear index
+# computation.  _index_expr in mlir_codegen_backend only handles linear exprs.
+try:
+    from torch._inductor.utils import FloorDiv as _FloorDiv, ModularIndexing as _ModularIndexing
+    _PROLOGUE_NONLINEAR_TYPES = (_FloorDiv, _ModularIndexing)
+except ImportError:
+    _PROLOGUE_NONLINEAR_TYPES = ()
+
 class MLIRScheduling(BaseScheduling):
     count = 0
     target_kernel = MLIRKernel
@@ -60,6 +68,16 @@ class MLIRScheduling(BaseScheduling):
                 return False
 
             if list(node1.read_writes.writes)[0].name in [dep.name for dep in node2.read_writes.reads]:
+                # Block prologue fusion when any read index requires non-linear
+                # computation (FloorDiv / ModularIndexing).  This arises when the
+                # prologue clones a permuted+reshaped spatial patch; fusing it into
+                # the GEMM would require _index_expr to handle FloorDiv, which it
+                # cannot emit.  Leave the clone as a standalone elementwise kernel.
+                if _PROLOGUE_NONLINEAR_TYPES and any(
+                    dep.index.atoms(*_PROLOGUE_NONLINEAR_TYPES)
+                    for dep in node1.read_writes.reads
+                ):
+                    return self.scheduler.can_fuse_origin(node1, node2, is_reorder_round)
                 node1 = self.revert_group(node1)
                 return True
         return self.scheduler.can_fuse_origin(node1, node2, is_reorder_round)

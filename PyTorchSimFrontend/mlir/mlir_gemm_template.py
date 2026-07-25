@@ -338,6 +338,13 @@ class MLIRGemmTemplate(MLIRTemplate):
 
         full_tile_candidates = []
         for idx, (TILE_M, TILE_N, TILE_K) in enumerate(tile_candidates):
+            # Clamp TILE_K to actual K for depthwise (K=1) where the candidate
+            # comes back padded to 8; matmul correctness requires the tile to
+            # match the real reduction length. TILE_M / TILE_N must retain the
+            # 8-pad computed in gemm_combination_mapping — clamping them drops
+            # the alignment the SRAM / systolic layout relies on (e.g. N=4
+            # Linear produces wrong output unless TILE_N stays at 8).
+            if K > 0: TILE_K = min(TILE_K, K)
             # Case 1: calculate sub tile size for fine-grained DMA
             if extension_config.CONFIG_SUBTILE:
                 SUB_TILE_M = TILE_M if (TILE_M < kernel.vector_lane or n_prologue_node) else kernel.vector_lane

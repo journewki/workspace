@@ -134,3 +134,17 @@ Development happens on the `develop` branch; PRs target `develop`.
 - **Full ISA simulation**: Spike runs every RISC-V instruction (slow, for correctness)
 - **Tile-Level Simulation (TLS)**: Uses pre-computed tile latencies from compiler analysis (fast, set `TORCHSIM_TLS_MODE=1`)
 - **Functional mode**: Skips Spike entirely (`pytorchsim_functional_mode=False`)
+
+`pytorchsim_functional_mode=False` (0) = Spike skipped, kernel outputs remain zero/uninitialised — use for fast compile-only checks.
+`pytorchsim_functional_mode=True` (1) = Spike runs and writes results back to Python tensors — required for numerical correctness tests.
+
+## Convolution Backward (Training Support)
+
+`aten.convolution_backward` is implemented via a custom decomposition in `PyTorchSimFrontend/mlir/mlir_decomposition.py`. Key design notes:
+
+- **F.pad is forbidden** in backward helper functions. Inductor traces through `F.pad`, producing DMA accesses at negative offsets → Spike exit 255. Use `torch.cat` of explicit zero tensors instead.
+- **Weight slices are always non-contiguous.** `weight[:,:,ki,kj]` has outer stride `Cin*Kh*Kw`, not `Cin`. Always call `.contiguous()` after reshaping weight slices. Using `torch.bmm` with groups as the batch dim avoids per-group mm loops and keeps memory contiguous.
+- **Inductor may pass 3D tensors to conv wrappers** via `reinterpret_tensor` buffer reuse. All three conv wrapper templates (`mlir_conv_{sb,mt,sbs}_template.py`) add `X = X.view(BATCH, I_C, I_H, I_W)` at the top.
+- **Non-contiguous saved tensors in autograd.Function** → GEMM DMA OOB. Always call `.contiguous()` before `ctx.save_for_backward` on any tensor that is a slice with non-unit stride.
+
+See `SESSION_CONTEXT.md` for current pass/fail status and `experiment_logs/` for detailed debugging history.

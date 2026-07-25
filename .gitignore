@@ -1,5 +1,10 @@
 __pycache__/
 TOGSim/build/
+PyTorchSimDevice/build/
+PyTorchSimDevice/torch_openreg/lib/
+*.so
+*.deb
+.claude/
 .vscode
 *.ipynb_checkpoints
 output

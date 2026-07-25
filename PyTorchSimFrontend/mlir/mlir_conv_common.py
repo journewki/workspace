@@ -92,6 +92,7 @@ class MLIRConvCommonTemplate(MLIRTemplate):
         Y = self.output_node
         Bias = None if len(self.input_nodes) == 2 else self.input_nodes[2]
 
+        x_size = X.get_size()
         options = dict(
             kernel=self.kernel,
             KERNEL_NAME=kernel_name,
@@ -102,6 +103,10 @@ class MLIRConvCommonTemplate(MLIRTemplate):
             OUTPUT=Y,
             PADDING_H=self.padding[0],
             PADDING_W=self.padding[1],
+            BATCH=int(x_size[0]),
+            I_C=int(x_size[1]),
+            I_H=int(x_size[2]),
+            I_W=int(x_size[3]),
             VALIDATION_MODE=extension_config.pytorchsim_functional_mode,
             input_reorder=self.input_reorder
         )

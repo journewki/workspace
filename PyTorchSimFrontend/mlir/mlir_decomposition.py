@@ -105,6 +105,9 @@ def _group_conv_cin1_cout1(
     kernel elements. For competitive performance, add a dedicated template (or fused) kernel
     instead of relying on this decomposition.
     """
+    # Ensure contiguous NCHW layout — non-contiguous inputs (e.g. channels_last from
+    # unflatten+permute in transformer blocks) produce wrong DMA addresses in the MLIR kernel.
+    input = input.contiguous()
     n, c_in, _, _ = input.shape
     # PyTorch layout: ``[Cout, Cin/groups, Kh, Kw]`` i.e. ``[G, 1, Kh, Kw]`` here.
     c_out, cin_pg, kh, kw = weight.shape
@@ -115,8 +118,23 @@ def _group_conv_cin1_cout1(
     ph, pw = _pair_2d(padding)
     d_h, d_w = _pair_2d(dilation)
 
-    # (left, right, top, bottom) for last two dims
-    x_pad = F.pad(input, (pw, pw, ph, ph))
+    # Build padded input with torch.cat instead of F.pad.
+    # F.pad is traced through by Inductor, producing DMA accesses at negative DRAM offsets
+    # for border kernel positions (e.g. ki=0 with ph>0) — reads from memory before the tensor.
+    # torch.cat materialises the zeros as a real contiguous DRAM buffer, keeping all offsets >=0.
+    _, _, h_in, w_in = input.shape
+    dt, dev = input.dtype, input.device
+    if ph > 0:
+        zr_h = torch.zeros(n, c_in, ph, w_in, dtype=dt, device=dev)
+        x_h = torch.cat([zr_h, input, zr_h], dim=2)
+    else:
+        x_h = input
+    if pw > 0:
+        h_padded = x_h.shape[2]
+        zr_w = torch.zeros(n, c_in, h_padded, pw, dtype=dt, device=dev)
+        x_pad = torch.cat([zr_w, x_h, zr_w], dim=3)
+    else:
+        x_pad = x_h
     _, _, hp, wp = x_pad.shape
 
     h_out = (hp - d_h * (kh - 1) - 1) // sh + 1
@@ -241,9 +259,26 @@ def _conv_grad_input(
     full_ph = dilation[0] * (Kh - 1) - padding[0]
     full_pw = dilation[1] * (Kw - 1) - padding[1]
 
-    go_pad = F.pad(grad_output, (full_pw, full_pw, full_ph, full_ph))
+    # Build the padded buffer via torch.cat so Inductor materialises it as a real
+    # contiguous DRAM buffer (unlike F.pad which Inductor traces through, producing
+    # DMA addresses that can be negative or past-end for border filter positions).
+    H_go = grad_output.shape[2]
+    W_go = grad_output.shape[3]
+    dt, dev = grad_output.dtype, grad_output.device
+    if full_ph > 0:
+        zr_h = torch.zeros(N, C_out, full_ph, W_go, dtype=dt, device=dev)
+        go_h = torch.cat([zr_h, grad_output, zr_h], dim=2)
+    else:
+        go_h = grad_output
+    if full_pw > 0:
+        H_tmp = H_go + 2 * full_ph if full_ph > 0 else H_go
+        zr_w = torch.zeros(N, C_out, H_tmp, full_pw, dtype=dt, device=dev)
+        go_pad = torch.cat([zr_w, go_h, zr_w], dim=3)
+    else:
+        go_pad = go_h
 
     kij_results = []
+    NHW = N * H_in * W_in
     for ki in range(Kh):
         for kj in range(Kw):
             # Plain slice into padded grad_output — no flip, no negative stride
@@ -251,22 +286,31 @@ def _conv_grad_input(
             # Use REVERSED kernel indices to avoid weight.flip()
             ri, rj = Kh - 1 - ki, Kw - 1 - kj
 
-            group_results = []
-            for g in range(groups):
-                ds, de = g * cout_per_g, (g + 1) * cout_per_g
-                pg = patch[:, ds:de]                    # [N, cout_per_g, H_in, W_in]
-                # weight may be channels_last with strides like (576,1,192,64);
-                # scalar-indexing dims 2,3 yields [cout_per_g, cin_per_g] with stride (576,1).
-                # .contiguous() forces a copy so MLIR codegen sees stride (cin_per_g, 1).
-                wg = weight[ds:de, :, ri, rj].contiguous()  # [cout_per_g, cin_per_g]
-                # [N*H*W, cout_per_g] @ [cout_per_g, cin_per_g] → [N*H*W, cin_per_g]
-                contrib = torch.mm(
-                    pg.permute(0, 2, 3, 1).reshape(-1, cout_per_g),
-                    wg,
-                ).reshape(N, H_in, W_in, cin_per_g).permute(0, 3, 1, 2)  # [N, cin_per_g, H, W]
-                group_results.append(contrib)
+            # Batched matmul over groups (eliminates Python for-loop over g)
+            # patch: [N, C_out, H_in, W_in] → [N, groups, cout_per_g, H_in*W_in]
+            #      → permute to [groups, cout_per_g, N, H_in*W_in]
+            #      → reshape to [groups, cout_per_g, N*H_in*W_in]
+            patch_g = patch.reshape(N, groups, cout_per_g, H_in * W_in)
+            patch_g = patch_g.permute(1, 2, 0, 3).reshape(groups, cout_per_g, NHW).contiguous()
+            # [groups, cout_per_g, N*H*W]
 
-            kij_results.append(torch.cat(group_results, dim=1))  # [N, C_in, H, W]
+            # weight[:, :, ri, rj]: [C_out, cin_per_g] → [groups, cout_per_g, cin_per_g]
+            # .contiguous() forces clean strides for MLIR codegen
+            w_kij = weight[:, :, ri, rj].reshape(groups, cout_per_g, cin_per_g).contiguous()
+            # Transpose to [groups, cin_per_g, cout_per_g]
+            w_kij_t = w_kij.permute(0, 2, 1).contiguous()
+
+            # bmm: [groups, cin_per_g, cout_per_g] @ [groups, cout_per_g, N*H*W]
+            #    → [groups, cin_per_g, N*H*W]
+            contrib = torch.bmm(w_kij_t, patch_g)  # [groups, cin_per_g, N*H*W]
+
+            # Reshape back to [N, C_in, H_in, W_in]:
+            # [groups, cin_per_g, N, H_in, W_in] → permute → [N, groups, cin_per_g, H_in, W_in]
+            contrib = contrib.reshape(groups, cin_per_g, N, H_in, W_in)
+            contrib = contrib.permute(2, 0, 1, 3, 4).reshape(N, C_in, H_in, W_in).contiguous()
+            # [N, C_in, H_in, W_in]
+
+            kij_results.append(contrib)
 
     # Sum over all Kh*Kw positions (no in-place ops, no flip)
     result = kij_results[0]
@@ -298,7 +342,34 @@ def _conv_backward_weight(
     H_out = grad_output.shape[2]
     W_out = grad_output.shape[3]
 
-    x_pad = F.pad(input, (padding[1], padding[1], padding[0], padding[0]))
+    # Build padded buffer via torch.cat to force materialisation as a real DRAM buffer.
+    # Same reasoning as go_pad in _conv_grad_input: prevents Inductor from tracing
+    # through F.pad and producing DMA addresses that are OOB for border kernel positions.
+    N_x, C_in_x, H_in_real, W_in_real = input.shape
+    dt_x, dev_x = input.dtype, input.device
+    ph, pw = padding[0], padding[1]
+    if ph > 0:
+        zr_h = torch.zeros(N_x, C_in_x, ph, W_in_real, dtype=dt_x, device=dev_x)
+        x_h = torch.cat([zr_h, input, zr_h], dim=2)
+    else:
+        x_h = input
+    if pw > 0:
+        H_tmp = H_in_real + 2 * ph if ph > 0 else H_in_real
+        zr_w = torch.zeros(N_x, C_in_x, H_tmp, pw, dtype=dt_x, device=dev_x)
+        x_pad = torch.cat([zr_w, x_h, zr_w], dim=3)
+    else:
+        x_pad = x_h
+
+    # Precompute grad_output reshaped for batched matmul over groups
+    # grad_output: [N, C_out, H_out, W_out]
+    # → [N, groups, cout_per_g, H_out*W_out] → [groups, cout_per_g, N, H_out*W_out]
+    # → [groups, cout_per_g, N*H_out*W_out]
+    NHW_out = N * H_out * W_out
+    go_g = grad_output.reshape(N, groups, cout_per_g, H_out * W_out)
+    go_g = go_g.permute(1, 2, 0, 3).reshape(groups, cout_per_g, NHW_out).contiguous()
+    # [groups, cout_per_g, N*H_out*W_out]
+
+    C_in = groups * cin_per_g
 
     # Build results per (ki, kj) position — no in-place writes
     kij_results = []  # each entry: [C_out, cin_per_g]
@@ -308,19 +379,22 @@ def _conv_backward_weight(
             cols = torch.arange(W_out, device=input.device, dtype=torch.long) * stride[1] + kj * dilation[1]
             patch = x_pad[:, :, rows[:, None], cols[None, :]]  # [N, C_in, H_out, W_out]
 
-            group_results = []  # each: [cout_per_g, cin_per_g]
-            for g in range(groups):
-                cs, ce = g * cin_per_g, (g + 1) * cin_per_g
-                ds, de = g * cout_per_g, (g + 1) * cout_per_g
-                # Permute then reshape may leave non-contiguous strides; force contiguous
-                # so the MLIR codegen sees simple (row, 1) strides for DMA.
-                pg = patch[:, cs:ce].permute(1, 0, 2, 3).reshape(cin_per_g, -1).contiguous()   # [cin_pg, N*H*W]
-                dg = grad_output[:, ds:de].permute(1, 0, 2, 3).reshape(cout_per_g, -1).contiguous()  # [cout_pg, N*H*W]
-                # pg.t() is [N*H*W, cin_pg] non-contiguous; force contiguous to keep DMA strides clean.
-                group_results.append(torch.mm(dg, pg.t().contiguous()))  # [cout_pg, cin_pg]
+            # Batched matmul over groups (eliminates Python for-loop over g)
+            # patch: [N, C_in, H_out, W_out] → [N, groups, cin_per_g, H_out*W_out]
+            #      → [groups, cin_per_g, N, H_out*W_out] → [groups, cin_per_g, N*H_out*W_out]
+            patch_g = patch.reshape(N, groups, cin_per_g, H_out * W_out)
+            patch_g = patch_g.permute(1, 2, 0, 3).reshape(groups, cin_per_g, NHW_out).contiguous()
+            # [groups, cin_per_g, N*H_out*W_out]
 
-            # Cat groups along output-channel dim: [C_out, cin_per_g]
-            kij_results.append(torch.cat(group_results, dim=0))
+            # Transpose patch: [groups, N*H_out*W_out, cin_per_g]
+            patch_g_t = patch_g.permute(0, 2, 1).contiguous()
+
+            # bmm: [groups, cout_per_g, N*H*W] @ [groups, N*H*W, cin_per_g]
+            #    → [groups, cout_per_g, cin_per_g]
+            gw = torch.bmm(go_g, patch_g_t)  # [groups, cout_per_g, cin_per_g]
+
+            # Reshape to [C_out, cin_per_g]
+            kij_results.append(gw.reshape(C_out, cin_per_g))
 
     # Stack over kernel positions: [Kh*Kw, C_out, cin_per_g]
     # Then reshape + permute to [C_out, cin_per_g, Kh, Kw]

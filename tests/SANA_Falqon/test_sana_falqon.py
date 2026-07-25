@@ -70,6 +70,60 @@ INNER_DIM = SMALL_SANA_CONFIG["num_attention_heads"] * SMALL_SANA_CONFIG["attent
 FALQON_RANK = 4
 
 
+# ---------------------------------------------------------------------------
+# Monkey-patch: force .contiguous() after unflatten+permute in transformer block
+#
+# Root cause: When unflatten+permute creates a channels_last view inside a
+# compiled graph, Inductor may elide the view and pass the raw 3D tensor
+# directly to the conv wrapper.  The wrapper does .reshape(B,C,H,W) which
+# produces NCHW — a *transposed* interpretation vs the intended channels_last
+# layout.  Adding .contiguous() materialises the view so the conv wrapper
+# receives a proper 4D tensor.
+# ---------------------------------------------------------------------------
+_original_sana_block_forward = SanaTransformerBlock.forward
+
+def _patched_sana_block_forward(self, hidden_states, attention_mask=None,
+                                 encoder_hidden_states=None,
+                                 encoder_attention_mask=None,
+                                 timestep=None, height=None, width=None):
+    batch_size = hidden_states.shape[0]
+
+    # 1. Modulation
+    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+        self.scale_shift_table[None] + timestep.reshape(batch_size, 6, -1)
+    ).chunk(6, dim=1)
+
+    # 2. Self Attention
+    norm_hidden_states = self.norm1(hidden_states)
+    norm_hidden_states = norm_hidden_states * (1 + scale_msa) + shift_msa
+    norm_hidden_states = norm_hidden_states.to(hidden_states.dtype)
+
+    attn_output = self.attn1(norm_hidden_states)
+    hidden_states = hidden_states + gate_msa * attn_output
+
+    # 3. Cross Attention
+    if self.attn2 is not None:
+        attn_output = self.attn2(
+            hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            attention_mask=encoder_attention_mask,
+        )
+        hidden_states = attn_output + hidden_states
+
+    # 4. Feed-forward — .contiguous() added after unflatten+permute
+    norm_hidden_states = self.norm2(hidden_states)
+    norm_hidden_states = norm_hidden_states * (1 + scale_mlp) + shift_mlp
+
+    norm_hidden_states = norm_hidden_states.unflatten(1, (height, width)).permute(0, 3, 1, 2).contiguous()
+    ff_output = self.ff(norm_hidden_states)
+    ff_output = ff_output.flatten(2, 3).permute(0, 2, 1)
+    hidden_states = hidden_states + gate_mlp * ff_output
+
+    return hidden_states
+
+SanaTransformerBlock.forward = _patched_sana_block_forward
+
+
 # ===================================================================
 # Test result comparison (same pattern as test_diffusion.py / test_llama.py)
 # ===================================================================
@@ -134,7 +188,7 @@ class FalqonMatmul(torch.autograd.Function):
         main_out = res[:, :out_features]
         A_out = res[:, out_features:]
 
-        ctx.save_for_backward(weight[:out_features, :], A_out)
+        ctx.save_for_backward(weight[:out_features, :].contiguous(), A_out.contiguous())
         ctx.orig_shape = orig_shape
 
         return main_out.reshape(*orig_shape[:-1], out_features)
@@ -615,13 +669,17 @@ def run_falqon_training_step_test(device, rtol=1e-3, atol=1e-3):
     if len(converted) > 4:
         print(f"  ... and {len(converted) - 4} more")
 
+    # Move to device BEFORE capturing `trainable`; .to(device) creates new
+    # Parameter objects for a different device, and the stale CPU Parameters
+    # would never receive gradients.
+    model = model.to(device)
+
     # Only B parameters are trainable
     trainable = [p for p in model.parameters() if p.requires_grad]
     print(f"Trainable parameters: {len(trainable)} (all B matrices)")
     total_params = sum(p.numel() for p in trainable)
     print(f"Total trainable params: {total_params}")
 
-    model = model.to(device)
     optimizer = torch.optim.AdamW(trainable, lr=1e-3)
 
     # Synthetic data (generate on CPU, move to device)
@@ -641,11 +699,14 @@ def run_falqon_training_step_test(device, rtol=1e-3, atol=1e-3):
     noisy_input = (1.0 - sigma) * latent + sigma * noise
     target = noise - latent  # velocity target
 
+    # Compile the model for NPU (eager convolution not supported on NPU device)
+    compiled_model = torch.compile(model, dynamic=False)
+
     # --- Training Step ---
     print("\n--- Step 1 ---")
     optimizer.zero_grad()
 
-    pred = model(
+    pred = compiled_model(
         hidden_states=noisy_input,
         encoder_hidden_states=enc,
         timestep=timestep,
@@ -679,7 +740,7 @@ def run_falqon_training_step_test(device, rtol=1e-3, atol=1e-3):
     print("\n--- Step 2 ---")
     optimizer.zero_grad()
 
-    pred2 = model(
+    pred2 = compiled_model(
         hidden_states=noisy_input,
         encoder_hidden_states=enc,
         timestep=timestep,
